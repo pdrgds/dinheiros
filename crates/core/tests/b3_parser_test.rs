@@ -297,3 +297,58 @@ fn test_b3_cdb_rows_are_skipped() {
         "CDB rows must be skipped"
     );
 }
+
+/// Movement types the parser has no branch for (corporate actions like
+/// Incorporação / Retirada) must come back in `unhandled` so the import can
+/// tell the user, instead of vanishing into stderr.
+#[test]
+fn test_b3_unhandled_movement_types_are_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vrgl3 = "VRGL3 - VRGLINHAS";
+    #[rustfmt::skip]
+    let rows: Vec<common::B3Row> = vec![
+        ("Credito", "31/03/2026", "Incorporação", vrgl3,                     28630.0, 0.0,   0.0),
+        ("Debito",  "02/04/2026", "Retirada",     vrgl3,                     28630.0, 0.0,   0.0),
+        ("Credito", "18/11/2026", "Compra",       "ITSA4 - ITAUSA S/A",        800.0, 13.39, 10712.0),
+    ];
+    let path = common::write_b3_xlsx(tmp.path(), "unhandled.xlsx", &rows);
+
+    let result = parse_b3_xlsx(&path).expect("failed to parse B3 XLSX");
+
+    assert_eq!(result.transactions.len(), 1);
+    let unhandled: Vec<(&str, &str, NaiveDate)> = result
+        .unhandled
+        .iter()
+        .map(|u| (u.movimentacao.as_str(), u.symbol.as_str(), u.date))
+        .collect();
+    assert_eq!(
+        unhandled,
+        vec![
+            (
+                "Incorporação",
+                "VRGL3",
+                NaiveDate::from_ymd_opt(2026, 3, 31).unwrap()
+            ),
+            (
+                "Retirada",
+                "VRGL3",
+                NaiveDate::from_ymd_opt(2026, 4, 2).unwrap()
+            ),
+        ]
+    );
+}
+
+/// Rows skipped on purpose (CDB, custody Transferência) are not "unhandled".
+#[test]
+fn test_b3_intentional_skips_are_not_reported_as_unhandled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = common::write_b3_sample_xlsx(tmp.path());
+
+    let result = parse_b3_xlsx(&path).expect("failed to parse B3 XLSX");
+
+    assert!(
+        result.unhandled.is_empty(),
+        "sample has only handled or intentionally skipped rows, got {:?}",
+        result.unhandled
+    );
+}

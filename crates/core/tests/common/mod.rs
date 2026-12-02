@@ -42,29 +42,15 @@ use rust_xlsxwriter::Workbook;
 /// - 12 transactions (CDB skipped, both Transferência rows dropped)
 /// - 2 income entries (1 Dividend + 1 JCP)
 pub fn write_b3_sample_xlsx(dir: &Path) -> PathBuf {
-    let path = dir.join("b3_sample.xlsx");
-
-    let header: [&str; 8] = [
-        "Entrada/Saída",
-        "Data",
-        "Movimentação",
-        "Produto",
-        "Instituição",
-        "Quantidade",
-        "Preço unitário",
-        "Valor da Operação",
-    ];
-
     let petr4 = "PETR4 - PETROLEO BRASILEIRO S/A";
     let bbas3 = "BBAS3 - BANCO DO BRASIL";
     let itub4 = "ITUB4 - ITAU UNIBANCO";
     let vale3 = "VALE3 - VALE";
     let tesouro = "Tesouro Selic 2027";
     let cdb = "CDB 110% CDI Banco Inter";
-    let inst = "DEMO BROKER";
 
     #[rustfmt::skip]
-    let rows: Vec<(&str, &str, &str, &str, f64, f64, f64)> = vec![
+    let rows: Vec<B3Row> = vec![
         ("Debito",  "15/01/2024", "Compra",                      petr4,   100.0,  35.00,   3500.00),
         ("Credito", "20/06/2024", "Venda",                       petr4,    50.0,  38.00,   1900.00),
         ("Credito", "10/01/2024", "Transferência - Liquidação",  bbas3,    10.0,  50.00,    500.00),
@@ -82,6 +68,29 @@ pub fn write_b3_sample_xlsx(dir: &Path) -> PathBuf {
         ("Credito", "12/06/2024", "Bonificação em Ativos",       vale3,     5.0,   0.0,       0.0),
         ("Debito",  "25/07/2024", "Leilão de Fração",            vale3,     2.0,  60.00,    120.00),
     ];
+
+    write_b3_xlsx(dir, "b3_sample.xlsx", &rows)
+}
+
+/// One B3 "Movimentação" row: (Entrada/Saída, Data, Movimentação, Produto,
+/// Quantidade, Preço unitário, Valor da Operação).
+pub type B3Row<'a> = (&'a str, &'a str, &'a str, &'a str, f64, f64, f64);
+
+/// Write a B3 "Movimentação" XLSX with the given rows into `dir/file_name`.
+pub fn write_b3_xlsx(dir: &Path, file_name: &str, rows: &[B3Row]) -> PathBuf {
+    let path = dir.join(file_name);
+
+    let header: [&str; 8] = [
+        "Entrada/Saída",
+        "Data",
+        "Movimentação",
+        "Produto",
+        "Instituição",
+        "Quantidade",
+        "Preço unitário",
+        "Valor da Operação",
+    ];
+    let inst = "DEMO BROKER";
 
     let mut workbook = Workbook::new();
     let sheet = workbook
