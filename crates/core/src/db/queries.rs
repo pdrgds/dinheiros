@@ -230,6 +230,39 @@ fn row_to_daily_price(row: &rusqlite::Row) -> Result<DailyPrice> {
     })
 }
 
+/// Record days `source` was asked for and had no data for, so backfill stops
+/// requesting them.
+pub fn insert_price_gaps(
+    db: &Database,
+    symbol: &str,
+    source: &str,
+    dates: &[NaiveDate],
+) -> Result<usize> {
+    let mut stmt = db
+        .conn()
+        .prepare("INSERT OR IGNORE INTO price_gaps (symbol, date, source) VALUES (?1, ?2, ?3)")?;
+    let mut inserted = 0;
+    for date in dates {
+        inserted += stmt.execute(params![symbol, date.to_string(), source])?;
+    }
+    Ok(inserted)
+}
+
+pub fn get_price_gaps(
+    db: &Database,
+    symbol: &str,
+    source: &str,
+) -> Result<std::collections::HashSet<NaiveDate>> {
+    let mut stmt = db
+        .conn()
+        .prepare("SELECT date FROM price_gaps WHERE symbol = ?1 AND source = ?2")?;
+    let rows = stmt.query_map(params![symbol, source], |row| row.get::<_, String>(0))?;
+    Ok(rows
+        .filter_map(|r| r.ok())
+        .filter_map(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok())
+        .collect())
+}
+
 pub fn get_config(db: &Database, key: &str) -> Result<Option<String>> {
     let mut stmt = db
         .conn()
