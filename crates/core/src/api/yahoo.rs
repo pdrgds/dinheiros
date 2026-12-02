@@ -70,19 +70,19 @@ pub fn to_yahoo_symbol_with_db(symbol: &str, asset_type: &str, db: &crate::db::D
 /// US exchanges return None (no suffix needed).
 fn ibkr_exchange_to_yahoo_suffix(exchange: &str) -> Option<&'static str> {
     match exchange {
-        "EBS" => Some("SW"),            // SIX Swiss Exchange
-        "SWB2" | "SWB" => Some("SG"),   // Stuttgart
-        "FWB" | "FWB2" => Some("F"),    // Frankfurt
-        "IBIS" | "XETRA" => Some("DE"), // Xetra
-        "HEX" => Some("HE"),            // Helsinki
-        "CPH" => Some("CO"),            // Copenhagen
-        "AEB" => Some("AS"),            // Amsterdam (Euronext)
-        "SBF" => Some("PA"),            // Paris (Euronext)
-        "BM" => Some("MC"),             // Madrid
-        "LSE" => Some("L"),             // London
-        "TSE" => Some("TO"),            // Toronto
-        "ASX" => Some("AX"),            // Australia
-        _ => None,                      // US exchanges: NASDAQ, NYSE, AMEX, ARCA, BATS, PINK, etc.
+        "EBS" => Some("SW"),                      // SIX Swiss Exchange
+        "SWB2" | "SWB" => Some("SG"),             // Stuttgart
+        "FWB" | "FWB2" => Some("F"),              // Frankfurt
+        "IBIS" | "IBIS2" | "XETRA" => Some("DE"), // Xetra
+        "HEX" => Some("HE"),                      // Helsinki
+        "CPH" => Some("CO"),                      // Copenhagen
+        "AEB" => Some("AS"),                      // Amsterdam (Euronext)
+        "SBF" => Some("PA"),                      // Paris (Euronext)
+        "BM" => Some("MC"),                       // Madrid
+        "LSE" => Some("L"),                       // London
+        "TSE" => Some("TO"),                      // Toronto
+        "ASX" => Some("AX"),                      // Australia
+        _ => None, // US exchanges: NASDAQ, NYSE, AMEX, ARCA, BATS, PINK, etc.
     }
 }
 
@@ -104,4 +104,20 @@ fn naive_date_to_offset_datetime_eod(date: NaiveDate) -> time::OffsetDateTime {
     )
     .unwrap();
     td.with_hms(23, 59, 59).unwrap().assume_utc()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{queries, Database};
+
+    #[test]
+    fn ibkr_xetra_etf_segment_maps_to_de_suffix() {
+        let db = Database::open_in_memory().unwrap();
+        queries::set_config(&db, "exchange:SPYL", "IBIS2").unwrap();
+        assert_eq!(
+            to_yahoo_symbol_with_db("SPYL", "stock_intl", &db),
+            "SPYL.DE"
+        );
+    }
 }
