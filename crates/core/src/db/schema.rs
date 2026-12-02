@@ -85,6 +85,12 @@ impl Database {
                 value TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS symbol_lineage (
+                old_symbol  TEXT PRIMARY KEY,
+                new_symbol  TEXT NOT NULL,
+                date        TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_transactions_symbol ON transactions(symbol);
             CREATE INDEX IF NOT EXISTS idx_transactions_date   ON transactions(date);
             CREATE INDEX IF NOT EXISTS idx_daily_prices_symbol ON daily_prices(symbol);
