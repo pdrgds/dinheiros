@@ -67,8 +67,7 @@ fn cycle_terminates() {
     add_lineage(&db, "B", "A", "2030-01-01");
     let lineage = Lineage::load(&db).unwrap();
 
-    let resolved = lineage.canonical("A", d(2024, 1, 1));
-    assert!(resolved == "A" || resolved == "B");
+    assert_eq!(lineage.canonical("A", d(2024, 1, 1)), "A");
     let former = lineage.former_symbols("A");
     assert_eq!(former, vec!["B".to_string()]);
 }
@@ -81,4 +80,24 @@ fn label_formats() {
         lineage_label("NEW", &["MID".to_string(), "OLD".to_string()]),
         "NEW ← MID, OLD"
     );
+}
+
+#[test]
+fn rejects_malformed_date() {
+    let db = Database::open_in_memory().unwrap();
+    let result = db.conn().execute(
+        "INSERT INTO symbol_lineage (old_symbol, new_symbol, date) VALUES ('AGBA', 'ILLR', '2024/10/16')",
+        [],
+    );
+    assert!(result.is_err());
+}
+
+#[test]
+fn self_mapping_row_is_inert() {
+    let db = Database::open_in_memory().unwrap();
+    add_lineage(&db, "A", "A", "2030-01-01");
+    let lineage = Lineage::load(&db).unwrap();
+
+    assert_eq!(lineage.canonical("A", d(2024, 1, 1)), "A");
+    assert!(lineage.former_symbols("A").is_empty());
 }

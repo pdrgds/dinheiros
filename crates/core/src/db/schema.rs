@@ -88,7 +88,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS symbol_lineage (
                 old_symbol  TEXT PRIMARY KEY,
                 new_symbol  TEXT NOT NULL,
-                date        TEXT NOT NULL
+                date        TEXT NOT NULL CHECK (date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]')
             );
 
             CREATE INDEX IF NOT EXISTS idx_transactions_symbol ON transactions(symbol);
