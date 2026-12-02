@@ -592,6 +592,7 @@ impl AppRoot {
     fn do_full_resync(&mut self, cx: &mut Context<Self>) {
         // Clear all cached prices so everything gets re-fetched
         let _ = self.db.conn().execute("DELETE FROM daily_prices", []);
+        let _ = self.db.conn().execute("DELETE FROM price_gaps", []);
         self.status_message = Some("Cleared price cache, resyncing...".to_string());
         cx.notify();
         self.do_sync(cx);
