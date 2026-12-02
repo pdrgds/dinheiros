@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use gpui::{div, prelude::*, px, AnyElement, Div, FontWeight};
 
 use dinheiros_core::db::{queries, Database};
+use dinheiros_core::portfolio::lineage::{lineage_label, Lineage};
 use dinheiros_core::types::*;
 
 use crate::theme;
@@ -53,7 +54,7 @@ pub fn render_insights(db: &Database) -> AnyElement {
 // ---------------------------------------------------------------------------
 
 struct SymbolPnl {
-    symbol: String,
+    label: String,
     total_bought: f64,
     total_sold: f64,
     current_qty: f64,
@@ -66,13 +67,17 @@ struct SymbolPnl {
 
 fn compute_category_pnl(db: &Database, filter: impl Fn(&str) -> bool) -> Vec<SymbolPnl> {
     let txs = queries::get_all_transactions(db).unwrap_or_default();
+    let lineage = Lineage::load(db).unwrap_or_default();
 
     let mut by_symbol: BTreeMap<String, Vec<&Transaction>> = BTreeMap::new();
     for tx in &txs {
         if !filter(tx.asset_type.as_str()) {
             continue;
         }
-        by_symbol.entry(tx.symbol.clone()).or_default().push(tx);
+        by_symbol
+            .entry(lineage.canonical(&tx.symbol, tx.date))
+            .or_default()
+            .push(tx);
     }
 
     let mut results = Vec::new();
@@ -123,7 +128,7 @@ fn compute_category_pnl(db: &Database, filter: impl Fn(&str) -> bool) -> Vec<Sym
         let status = if qty > 0.0001 { "Holding" } else { "Sold" };
 
         results.push(SymbolPnl {
-            symbol: symbol.clone(),
+            label: lineage_label(symbol, &lineage.former_symbols(symbol)),
             total_bought,
             total_sold,
             current_qty: qty.max(0.0),
@@ -292,7 +297,7 @@ fn render_category_insights_n(
                     div()
                         .w(px(130.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(item.symbol.clone()),
+                        .child(item.label.clone()),
                 )
                 .child(div().w(px(55.0)).text_color(status_col).child(item.status))
                 .child(
