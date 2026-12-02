@@ -508,7 +508,7 @@ fn apply_sort(positions: &mut [Position], (col_ix, direction): (usize, ColumnSor
 /// Only Tesouro symbols get special treatment: the `Type` column already
 /// shows "Tesouro", and maturity years in the 2000s are unambiguous at
 /// 2 digits (e.g. "Tesouro Selic 2031" → "Selic 31"). Non-Tesouro symbols
-/// (tickers, BTC, etc.) are passed through unchanged — a stock whose ticker
+/// (tickers, BTC, etc.) are never shortened — a stock whose ticker
 /// happened to end in a 4-digit year should not be rewritten.
 ///
 /// A ticker with recorded predecessors in `symbol_lineage` renders as
