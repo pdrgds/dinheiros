@@ -323,6 +323,7 @@ fn test_compute_allocations() {
             pnl_brl: Some(300.0),
             pnl_pct: Some(8.57),
             weight: Some(50.0),
+            former_symbols: vec![],
         },
         Position {
             symbol: "LUNR".to_string(),
@@ -337,6 +338,7 @@ fn test_compute_allocations() {
             pnl_brl: Some(1420.0),
             pnl_pct: Some(97.26),
             weight: Some(30.0),
+            former_symbols: vec![],
         },
         Position {
             symbol: "BTC".to_string(),
@@ -351,6 +353,7 @@ fn test_compute_allocations() {
             pnl_brl: Some(18000.0),
             pnl_pct: Some(120.0),
             weight: Some(20.0),
+            former_symbols: vec![],
         },
     ];
 
@@ -583,4 +586,168 @@ fn test_empty_db_returns_empty() {
 
     let allocations = portfolio::compute_allocations(&positions);
     assert!(allocations.is_empty());
+}
+
+fn add_lineage(db: &Database, old: &str, new: &str, date: &str) {
+    db.conn()
+        .execute(
+            "INSERT INTO symbol_lineage (old_symbol, new_symbol, date) VALUES (?1, ?2, ?3)",
+            rusqlite::params![old, new, date],
+        )
+        .unwrap();
+}
+
+fn usd_tx(
+    symbol: &str,
+    tx_type: TxType,
+    date: (i32, u32, u32),
+    qty: f64,
+    price: f64,
+    hash: &str,
+) -> Transaction {
+    make_tx(
+        symbol,
+        AssetType::StockIntl,
+        tx_type,
+        NaiveDate::from_ymd_opt(date.0, date.1, date.2).unwrap(),
+        qty,
+        price,
+        "USD",
+        5.0,
+        hash,
+    )
+}
+
+fn usd_price(db: &Database, symbol: &str, close: f64) {
+    queries::upsert_daily_price(
+        db,
+        &DailyPrice {
+            symbol: symbol.to_string(),
+            date: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            close_price: close,
+            currency: "USD".to_string(),
+            brl_rate: 5.5,
+        },
+    )
+    .unwrap();
+}
+
+fn insert_agba_conversion(db: &Database) {
+    for tx in [
+        usd_tx("AGBA", TxType::Buy, (2024, 5, 2), 100.0, 4.0, "agba_buy1"),
+        usd_tx("AGBA", TxType::Buy, (2024, 5, 6), 100.0, 2.0, "agba_buy2"),
+        usd_tx("AGBA", TxType::Buy, (2024, 10, 2), 100.0, 0.0, "agba_bonus"),
+        usd_tx("AGBA", TxType::Sell, (2024, 10, 16), 300.0, 0.0, "agba_out"),
+        usd_tx("ILLR", TxType::Buy, (2024, 10, 16), 75.0, 0.0, "illr_in"),
+    ] {
+        queries::insert_transaction(db, &tx).unwrap();
+    }
+    usd_price(db, "ILLR", 0.02);
+}
+
+#[test]
+fn test_lineage_carries_cost_into_new_symbol() {
+    let db = Database::open_in_memory().unwrap();
+    insert_agba_conversion(&db);
+    add_lineage(&db, "AGBA", "ILLR", "2024-10-16");
+
+    let positions = portfolio::compute_positions(&db).unwrap();
+    assert_eq!(positions.len(), 1);
+    let illr = &positions[0];
+
+    assert_eq!(illr.symbol, "ILLR");
+    assert_eq!(illr.former_symbols, vec!["AGBA".to_string()]);
+    assert!((illr.quantity - 75.0).abs() < 1e-9);
+    assert!((illr.avg_cost - 8.0).abs() < 1e-9);
+    assert!((illr.avg_cost_brl - 40.0).abs() < 1e-9);
+    assert!((illr.current_value_brl.unwrap() - 8.25).abs() < 1e-9);
+    assert!((illr.pnl_brl.unwrap() - (8.25 - 3000.0)).abs() < 1e-9);
+}
+
+#[test]
+fn test_without_lineage_new_symbol_has_zero_cost() {
+    let db = Database::open_in_memory().unwrap();
+    insert_agba_conversion(&db);
+
+    let positions = portfolio::compute_positions(&db).unwrap();
+    let illr = positions.iter().find(|p| p.symbol == "ILLR").unwrap();
+
+    assert!(illr.former_symbols.is_empty());
+    assert!(illr.avg_cost.abs() < 1e-9);
+}
+
+#[test]
+fn test_lineage_ignores_old_symbol_trades_after_date() {
+    let db = Database::open_in_memory().unwrap();
+    insert_agba_conversion(&db);
+    add_lineage(&db, "AGBA", "ILLR", "2024-10-16");
+    queries::insert_transaction(
+        &db,
+        &usd_tx("AGBA", TxType::Buy, (2025, 1, 10), 10.0, 1.0, "agba_reused"),
+    )
+    .unwrap();
+    usd_price(&db, "AGBA", 1.5);
+
+    let positions = portfolio::compute_positions(&db).unwrap();
+    assert_eq!(positions.len(), 2);
+
+    let agba = positions.iter().find(|p| p.symbol == "AGBA").unwrap();
+    assert!((agba.quantity - 10.0).abs() < 1e-9);
+    assert!((agba.avg_cost - 1.0).abs() < 1e-9);
+    assert!(agba.former_symbols.is_empty());
+
+    let illr = positions.iter().find(|p| p.symbol == "ILLR").unwrap();
+    assert!((illr.avg_cost - 8.0).abs() < 1e-9);
+}
+
+#[test]
+fn test_lineage_two_hop_chain() {
+    let db = Database::open_in_memory().unwrap();
+    for tx in [
+        usd_tx("OLD", TxType::Buy, (2023, 6, 1), 10.0, 5.0, "old_buy"),
+        usd_tx("OLD", TxType::Sell, (2024, 1, 1), 10.0, 0.0, "old_out"),
+        usd_tx("MID", TxType::Buy, (2024, 1, 1), 10.0, 0.0, "mid_in"),
+        usd_tx("MID", TxType::Sell, (2025, 1, 1), 10.0, 0.0, "mid_out"),
+        usd_tx("NEW", TxType::Buy, (2025, 1, 1), 5.0, 0.0, "new_in"),
+    ] {
+        queries::insert_transaction(&db, &tx).unwrap();
+    }
+    usd_price(&db, "NEW", 3.0);
+    add_lineage(&db, "OLD", "MID", "2024-01-01");
+    add_lineage(&db, "MID", "NEW", "2025-01-01");
+
+    let positions = portfolio::compute_positions(&db).unwrap();
+    assert_eq!(positions.len(), 1);
+    let new = &positions[0];
+
+    assert_eq!(new.symbol, "NEW");
+    assert_eq!(
+        new.former_symbols,
+        vec!["MID".to_string(), "OLD".to_string()]
+    );
+    assert!((new.quantity - 5.0).abs() < 1e-9);
+    assert!((new.avg_cost - 10.0).abs() < 1e-9);
+}
+
+#[test]
+fn test_lineage_same_date_order_independent() {
+    let db = Database::open_in_memory().unwrap();
+    for tx in [
+        usd_tx("AGBA", TxType::Buy, (2024, 5, 2), 100.0, 4.0, "agba_buy1"),
+        usd_tx("AGBA", TxType::Buy, (2024, 5, 6), 100.0, 2.0, "agba_buy2"),
+        usd_tx("ILLR", TxType::Buy, (2024, 10, 16), 50.0, 0.0, "illr_in"),
+        usd_tx("AGBA", TxType::Sell, (2024, 10, 16), 200.0, 0.0, "agba_out"),
+    ] {
+        queries::insert_transaction(&db, &tx).unwrap();
+    }
+    usd_price(&db, "ILLR", 0.02);
+    add_lineage(&db, "AGBA", "ILLR", "2024-10-16");
+
+    let positions = portfolio::compute_positions(&db).unwrap();
+    assert_eq!(positions.len(), 1);
+    let illr = &positions[0];
+
+    assert_eq!(illr.symbol, "ILLR");
+    assert!((illr.quantity - 50.0).abs() < 1e-9);
+    assert!((illr.avg_cost - 12.0).abs() < 1e-9);
 }

@@ -12,6 +12,7 @@ fn test_create_database_and_tables() {
     assert!(tables.contains(&"daily_prices".to_string()));
     assert!(tables.contains(&"income".to_string()));
     assert!(tables.contains(&"config".to_string()));
+    assert!(tables.contains(&"symbol_lineage".to_string()));
 }
 
 #[test]

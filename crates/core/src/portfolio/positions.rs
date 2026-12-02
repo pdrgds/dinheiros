@@ -4,6 +4,7 @@ use rusqlite::Result;
 
 use crate::db::queries;
 use crate::db::Database;
+use crate::portfolio::lineage::Lineage;
 use crate::types::*;
 
 /// Intermediate struct to accumulate per-symbol position state while iterating transactions.
@@ -21,12 +22,13 @@ struct PositionAccum {
 /// using the latest available price from the daily_prices table.
 pub fn compute_positions(db: &Database) -> Result<Vec<Position>> {
     let transactions = queries::get_all_transactions(db)?;
+    let lineage = Lineage::load(db)?;
 
     // Group by (symbol, currency) to handle same symbol traded in different currencies.
     let mut accum: HashMap<(String, String), PositionAccum> = HashMap::new();
 
     for tx in &transactions {
-        let key = (tx.symbol.clone(), tx.currency.clone());
+        let key = (lineage.canonical(&tx.symbol, tx.date), tx.currency.clone());
         let entry = accum.entry(key).or_insert_with(|| PositionAccum {
             asset_type: tx.asset_type.clone(),
             currency: tx.currency.clone(),
@@ -111,6 +113,7 @@ pub fn compute_positions(db: &Database) -> Result<Vec<Position>> {
             pnl_brl,
             pnl_pct,
             weight: None, // filled in below
+            former_symbols: lineage.former_symbols(symbol),
         });
     }
 
