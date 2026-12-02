@@ -728,3 +728,26 @@ fn test_lineage_two_hop_chain() {
     assert!((new.quantity - 5.0).abs() < 1e-9);
     assert!((new.avg_cost - 10.0).abs() < 1e-9);
 }
+
+#[test]
+fn test_lineage_same_date_order_independent() {
+    let db = Database::open_in_memory().unwrap();
+    for tx in [
+        usd_tx("AGBA", TxType::Buy, (2024, 5, 2), 100.0, 4.0, "agba_buy1"),
+        usd_tx("AGBA", TxType::Buy, (2024, 5, 6), 100.0, 2.0, "agba_buy2"),
+        usd_tx("ILLR", TxType::Buy, (2024, 10, 16), 50.0, 0.0, "illr_in"),
+        usd_tx("AGBA", TxType::Sell, (2024, 10, 16), 200.0, 0.0, "agba_out"),
+    ] {
+        queries::insert_transaction(&db, &tx).unwrap();
+    }
+    usd_price(&db, "ILLR", 0.02);
+    add_lineage(&db, "AGBA", "ILLR", "2024-10-16");
+
+    let positions = portfolio::compute_positions(&db).unwrap();
+    assert_eq!(positions.len(), 1);
+    let illr = &positions[0];
+
+    assert_eq!(illr.symbol, "ILLR");
+    assert!((illr.quantity - 50.0).abs() < 1e-9);
+    assert!((illr.avg_cost - 12.0).abs() < 1e-9);
+}
