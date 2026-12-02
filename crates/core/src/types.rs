@@ -104,6 +104,7 @@ impl TxType {
 pub enum IncomeType {
     Dividend,
     Jcp,
+    Rendimento,
 }
 
 impl IncomeType {
@@ -111,6 +112,7 @@ impl IncomeType {
         match self {
             IncomeType::Dividend => "dividend",
             IncomeType::Jcp => "jcp",
+            IncomeType::Rendimento => "rendimento",
         }
     }
 
@@ -118,6 +120,7 @@ impl IncomeType {
         match s {
             "dividend" => Some(IncomeType::Dividend),
             "jcp" => Some(IncomeType::Jcp),
+            "rendimento" => Some(IncomeType::Rendimento),
             _ => None,
         }
     }
