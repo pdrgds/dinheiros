@@ -185,6 +185,8 @@ pub struct Position {
     pub pnl_brl: Option<f64>,
     pub pnl_pct: Option<f64>,
     pub weight: Option<f64>,
+    #[serde(default)]
+    pub former_symbols: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
