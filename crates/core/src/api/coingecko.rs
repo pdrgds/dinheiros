@@ -42,7 +42,8 @@ pub async fn fetch_btc_brl_current() -> Result<f64, Box<dyn std::error::Error>> 
     Ok(parsed.bitcoin.brl)
 }
 
-/// Fetch BTC/BRL daily prices over a date range via Binance klines API.
+/// Fetch BTC/BRL daily prices over a date range via Binance klines API, on
+/// the market-data-only host (api.binance.com answers HTTP 451 to US IPs).
 /// Free, no API key, BTC/BRL direct, goes back to Oct 2020.
 /// Returns (date, close_price) pairs.
 pub async fn fetch_btc_brl_history(
@@ -62,7 +63,7 @@ pub async fn fetch_btc_brl_history(
         }
 
         let url = format!(
-            "https://api.binance.com/api/v3/klines?symbol=BTCBRL&interval=1d&startTime={}&endTime={}&limit=1000",
+            "https://data-api.binance.vision/api/v3/klines?symbol=BTCBRL&interval=1d&startTime={}&endTime={}&limit=1000",
             start_ms, end_ms
         );
 
