@@ -85,6 +85,16 @@ impl Database {
                 value TEXT NOT NULL
             );
 
+            -- Trading days a price source was asked for and had no data for
+            -- (foreign-exchange holidays, delisting gaps). Keyed by source so a
+            -- ticker change makes those days eligible again.
+            CREATE TABLE IF NOT EXISTS price_gaps (
+                symbol TEXT NOT NULL,
+                date   TEXT NOT NULL,
+                source TEXT NOT NULL,
+                PRIMARY KEY (symbol, date, source)
+            );
+
             CREATE TABLE IF NOT EXISTS symbol_lineage (
                 old_symbol  TEXT PRIMARY KEY,
                 new_symbol  TEXT NOT NULL,

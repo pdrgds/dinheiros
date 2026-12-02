@@ -8,6 +8,14 @@ use crate::db::queries;
 use crate::db::Database;
 use crate::types::DailyPrice;
 
+/// A day a source returned nothing for is only recorded as a gap once it is
+/// this old, so late-published data (Yahoo bars, the D-1 Tesouro CSV) still
+/// gets picked up.
+const GAP_SETTLE_DAYS: i64 = 7;
+
+const BINANCE_SOURCE: &str = "binance";
+const TESOURO_SOURCE: &str = "tesouro-csv";
+
 #[derive(Debug)]
 pub struct ReconcileResult {
     pub prices_backfilled: usize,
@@ -16,8 +24,8 @@ pub struct ReconcileResult {
     pub rate_limited: bool,
 }
 
-/// Phase 1: Fetch today's prices for all held symbols.
-/// Returns count of prices successfully fetched.
+/// Phase 1: Fetch the latest close for all held symbols, stored under the
+/// trading day it belongs to. Returns count of prices successfully fetched.
 pub async fn fetch_current_prices(db: &Database) -> Result<usize, Box<dyn std::error::Error>> {
     let symbols = queries::get_distinct_symbols(db)?;
     let today = Local::now().date_naive();
@@ -38,19 +46,25 @@ pub async fn fetch_current_prices(db: &Database) -> Result<usize, Box<dyn std::e
             continue;
         }
 
+        // Tesouro Direto has no free live price feed; backfill_tesouro prices it
+        // from the Tesouro Transparente CSV through the previous business day.
+        if tesouro::is_tesouro(symbol) {
+            continue;
+        }
+
         // Gold: GC=F is USD per troy ounce, convert to BRL per gram
         if asset_type == "gold" {
             match yahoo::fetch_current_price("GC=F").await {
-                Ok(usd_per_oz) => {
-                    let usd_per_gram = usd_per_oz / 31.1035;
-                    match bcb_ptax::fetch_rate("USD", today).await {
+                Ok(quote) => {
+                    let usd_per_gram = quote.close / 31.1035;
+                    match bcb_ptax::fetch_rate("USD", quote.date).await {
                         Ok(ptax) => {
                             let brl_per_gram = usd_per_gram * ptax;
                             if let Err(e) = queries::upsert_daily_price(
                                 db,
                                 &DailyPrice {
                                     symbol: symbol.clone(),
-                                    date: today,
+                                    date: quote.date,
                                     close_price: brl_per_gram,
                                     currency: "BRL".to_string(),
                                     brl_rate: 1.0,
@@ -73,42 +87,12 @@ pub async fn fetch_current_prices(db: &Database) -> Result<usize, Box<dyn std::e
             continue;
         }
 
-        // Tesouro Direto: use radaropcoes API
-        if tesouro::is_tesouro(symbol) {
-            match tesouro::fetch_tesouro_price(symbol).await {
-                Ok(price) => {
-                    if let Err(e) = queries::upsert_daily_price(
-                        db,
-                        &DailyPrice {
-                            symbol: symbol.clone(),
-                            date: today,
-                            close_price: price,
-                            currency: "BRL".to_string(),
-                            brl_rate: 1.0,
-                        },
-                    ) {
-                        eprintln!(
-                            "[reconcile] warning: failed to store Tesouro price for {}: {}",
-                            symbol, e
-                        );
-                    } else {
-                        count += 1;
-                    }
-                }
-                Err(e) => {
-                    eprintln!(
-                        "[reconcile] warning: failed to fetch Tesouro price for {}: {}",
-                        symbol, e
-                    );
-                }
-            }
+        let Some(yahoo_sym) = yahoo::to_yahoo_symbol_with_db(symbol, asset_type, db) else {
             continue;
-        }
+        };
 
-        let yahoo_sym = yahoo::to_yahoo_symbol_with_db(symbol, asset_type, db);
-
-        let price = match yahoo::fetch_current_price(&yahoo_sym).await {
-            Ok(p) => p,
+        let quote = match yahoo::fetch_current_price(&yahoo_sym).await {
+            Ok(q) => q,
             Err(e) => {
                 eprintln!(
                     "[reconcile] warning: failed to fetch price for {}: {}",
@@ -118,27 +102,23 @@ pub async fn fetch_current_prices(db: &Database) -> Result<usize, Box<dyn std::e
             }
         };
 
-        let brl_rate = if currency != "BRL" {
-            match bcb_ptax::fetch_rate(currency, today).await {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!(
-                        "[reconcile] warning: failed to fetch PTAX rate for {} ({}): {}",
-                        currency, symbol, e
-                    );
-                    continue;
-                }
+        let (close_price, brl_rate) = match convert_quote(&quote, currency).await {
+            Ok(converted) => converted,
+            Err(e) => {
+                eprintln!(
+                    "[reconcile] warning: failed to fetch PTAX to price {} in {}: {}",
+                    symbol, currency, e
+                );
+                continue;
             }
-        } else {
-            1.0
         };
 
         if let Err(e) = queries::upsert_daily_price(
             db,
             &DailyPrice {
                 symbol: symbol.clone(),
-                date: today,
-                close_price: price,
+                date: quote.date,
+                close_price,
                 currency: currency.clone(),
                 brl_rate,
             },
@@ -189,6 +169,65 @@ pub async fn fetch_current_prices(db: &Database) -> Result<usize, Box<dyn std::e
     }
 
     Ok(count)
+}
+
+/// Price a quote in the currency the position was bought in, returning
+/// `(close_price, brl_rate)` for that currency. Yahoo can list a holding in a
+/// different currency than the trade (ANAU bought in USD, `ANAU.SW` quoted in
+/// CHF); storing the raw close against the position's currency misprices it.
+async fn convert_quote(
+    quote: &yahoo::Quote,
+    position_currency: &str,
+) -> Result<(f64, f64), Box<dyn std::error::Error>> {
+    let quote_currency = quote.currency.as_deref().unwrap_or(position_currency);
+    let position_rate = brl_rate_on(position_currency, quote.date).await?;
+    if quote_currency == position_currency {
+        return Ok((quote.close, position_rate));
+    }
+    let quote_rate = brl_rate_on(quote_currency, quote.date).await?;
+    Ok((
+        in_position_currency(quote.close, quote_rate, position_rate),
+        position_rate,
+    ))
+}
+
+async fn brl_rate_on(currency: &str, date: NaiveDate) -> Result<f64, Box<dyn std::error::Error>> {
+    if currency == "BRL" {
+        Ok(1.0)
+    } else {
+        bcb_ptax::fetch_rate(currency, date).await
+    }
+}
+
+/// Cross-convert a close through BRL: quote currency → BRL → position currency.
+fn in_position_currency(close: f64, quote_brl_rate: f64, position_brl_rate: f64) -> f64 {
+    close * quote_brl_rate / position_brl_rate
+}
+
+/// BRL per unit of a currency by date; BRL itself is always 1.0.
+struct BrlRates(Option<HashMap<NaiveDate, f64>>);
+
+impl BrlRates {
+    async fn fetch(
+        currency: &str,
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        if currency == "BRL" {
+            return Ok(BrlRates(None));
+        }
+        // Reach back a week so a window starting on a Brazilian holiday still
+        // finds the previous business day's rate (see find_closest_rate).
+        let rates = bcb_ptax::fetch_rates_range(currency, start - Duration::days(7), end).await?;
+        Ok(BrlRates(Some(rates.into_iter().collect())))
+    }
+
+    fn on(&self, date: NaiveDate) -> Option<f64> {
+        match &self.0 {
+            None => Some(1.0),
+            Some(rates) => find_closest_rate(rates, date),
+        }
+    }
 }
 
 /// Phase 2: Backfill historical price gaps.
@@ -243,6 +282,13 @@ pub async fn backfill_prices(db: &Database) -> Result<ReconcileResult, Box<dyn s
     })
 }
 
+/// Backfill covers history up to yesterday; today belongs to fetch_current_prices.
+/// Including today would re-request every symbol on each launch before its
+/// market opens, since no source has a bar for today yet.
+fn last_backfill_day(today: NaiveDate) -> NaiveDate {
+    today - Duration::days(1)
+}
+
 /// Backfill crypto prices via CoinGecko.
 /// Returns (backfilled, failed, up_to_date, rate_limited).
 async fn backfill_crypto(
@@ -250,19 +296,21 @@ async fn backfill_crypto(
     symbols: &[(String, String, String)],
 ) -> (usize, usize, usize, bool) {
     let today = Local::now().date_naive();
+    let through = last_backfill_day(today);
     let mut prices_backfilled = 0;
     let mut symbols_failed = 0;
     let mut symbols_up_to_date = 0;
 
     for (symbol, asset_type, _currency) in symbols {
-        let (start, end, missing) = match backfill_date_range(db, symbol, asset_type, today) {
-            Ok(Some(plan)) => plan,
-            Ok(None) => {
-                symbols_up_to_date += 1;
-                continue;
-            }
-            Err(_) => continue,
-        };
+        let (start, end, missing) =
+            match backfill_date_range(db, symbol, asset_type, through, BINANCE_SOURCE) {
+                Ok(Some(plan)) => plan,
+                Ok(None) => {
+                    symbols_up_to_date += 1;
+                    continue;
+                }
+                Err(_) => continue,
+            };
 
         // Binance klines API handles any range with pagination, no limit
         match coingecko::fetch_btc_brl_history(start, end).await {
@@ -286,6 +334,8 @@ async fn backfill_crypto(
                         prices_backfilled += 1;
                     }
                 }
+                let returned = prices.iter().map(|(d, _)| *d).collect();
+                record_gaps(db, symbol, BINANCE_SOURCE, &missing, &returned, today);
             }
             Err(e) => {
                 if is_rate_limited(&e) {
@@ -305,21 +355,28 @@ async fn backfill_stocks(
     symbols: &[(String, String, String)],
 ) -> (usize, usize, usize, bool) {
     let today = Local::now().date_naive();
+    let through = last_backfill_day(today);
     let mut prices_backfilled = 0;
     let mut symbols_failed = 0;
     let mut symbols_up_to_date = 0;
 
     for (symbol, asset_type, currency) in symbols {
-        let (start, end, missing) = match backfill_date_range(db, symbol, asset_type, today) {
-            Ok(Some(plan)) => plan,
-            Ok(None) => {
-                symbols_up_to_date += 1;
-                continue;
-            }
-            Err(_) => continue,
+        let Some(yahoo_sym) = yahoo::to_yahoo_symbol_with_db(symbol, asset_type, db) else {
+            symbols_up_to_date += 1;
+            continue;
         };
+        let source = format!("yahoo:{}", yahoo_sym);
 
-        let yahoo_sym = yahoo::to_yahoo_symbol_with_db(symbol, asset_type, db);
+        let (start, end, missing) =
+            match backfill_date_range(db, symbol, asset_type, through, &source) {
+                Ok(Some(plan)) => plan,
+                Ok(None) => {
+                    symbols_up_to_date += 1;
+                    continue;
+                }
+                Err(_) => continue,
+            };
+
         let history = match yahoo::fetch_history(&yahoo_sym, start, end).await {
             Ok(h) => h,
             Err(e) => {
@@ -332,35 +389,43 @@ async fn backfill_stocks(
             }
         };
 
-        let rate_map: Option<HashMap<NaiveDate, f64>> = if currency != "BRL" {
-            match bcb_ptax::fetch_rates_range(currency, start, end).await {
-                Ok(rates) => Some(rates.into_iter().collect()),
-                Err(e) => {
-                    if is_rate_limited(&e) {
-                        return (prices_backfilled, symbols_failed, symbols_up_to_date, true);
-                    }
-                    eprintln!(
-                        "[reconcile] PTAX failed for {} ({}): {}",
-                        currency, symbol, e
-                    );
-                    continue;
+        let quote_currency = history.currency.clone().unwrap_or_else(|| currency.clone());
+        let rates = async {
+            let position = BrlRates::fetch(currency, start, end).await?;
+            let quote = if quote_currency == *currency {
+                None
+            } else {
+                Some(BrlRates::fetch(&quote_currency, start, end).await?)
+            };
+            Ok::<_, Box<dyn std::error::Error>>((position, quote))
+        };
+        let (position_rates, quote_rates) = match rates.await {
+            Ok(r) => r,
+            Err(e) => {
+                if is_rate_limited(&e) {
+                    return (prices_backfilled, symbols_failed, symbols_up_to_date, true);
                 }
+                eprintln!(
+                    "[reconcile] PTAX failed for {} ({}): {}",
+                    currency, symbol, e
+                );
+                continue;
             }
-        } else {
-            None
         };
 
-        for (date, close_price) in &history {
+        for (date, close) in &history.closes {
             if !missing.contains(date) {
                 continue;
             }
-            let brl_rate = if currency != "BRL" {
-                match rate_map.as_ref().and_then(|m| find_closest_rate(m, *date)) {
-                    Some(rate) => rate,
+            let Some(brl_rate) = position_rates.on(*date) else {
+                continue;
+            };
+            let close_price = match &quote_rates {
+                None => *close,
+                Some(rates) => match rates.on(*date) {
+                    Some(quote_rate) => in_position_currency(*close, quote_rate, brl_rate),
                     None => continue,
-                }
-            } else {
-                1.0
+                },
             };
 
             if queries::upsert_daily_price(
@@ -368,7 +433,7 @@ async fn backfill_stocks(
                 &DailyPrice {
                     symbol: symbol.clone(),
                     date: *date,
-                    close_price: *close_price,
+                    close_price,
                     currency: currency.clone(),
                     brl_rate,
                 },
@@ -378,6 +443,9 @@ async fn backfill_stocks(
                 prices_backfilled += 1;
             }
         }
+
+        let returned = history.closes.iter().map(|(d, _)| *d).collect();
+        record_gaps(db, symbol, &source, &missing, &returned, today);
     }
     (prices_backfilled, symbols_failed, symbols_up_to_date, false)
 }
@@ -392,12 +460,13 @@ async fn backfill_tesouro(
     }
 
     let today = Local::now().date_naive();
+    let through = last_backfill_day(today);
 
     // Check if any symbol actually needs backfilling
     let needs_backfill: Vec<_> = symbols
         .iter()
         .filter(|(sym, at, _)| {
-            backfill_date_range(db, sym, at, today)
+            backfill_date_range(db, sym, at, through, TESOURO_SOURCE)
                 .ok()
                 .flatten()
                 .is_some()
@@ -434,19 +503,21 @@ async fn backfill_tesouro(
     let mut symbols_up_to_date = 0;
 
     for (symbol, asset_type, _) in symbols {
-        let (start, end, missing) = match backfill_date_range(db, symbol, asset_type, today) {
-            Ok(Some(plan)) => plan,
-            Ok(None) => {
-                symbols_up_to_date += 1;
-                continue;
-            }
-            Err(_) => continue,
-        };
+        let (start, end, missing) =
+            match backfill_date_range(db, symbol, asset_type, through, TESOURO_SOURCE) {
+                Ok(Some(plan)) => plan,
+                Ok(None) => {
+                    symbols_up_to_date += 1;
+                    continue;
+                }
+                Err(_) => continue,
+            };
 
         // Match our symbol to CSV entries
         // Our: "Tesouro Selic 2031" → CSV: "Tesouro Selic" with maturity year 2031
         // Our: "Tesouro IPCA+ 2029" → CSV: "Tesouro IPCA+" with maturity year 2029
         let (search_type, search_year) = parse_tesouro_symbol(symbol);
+        let mut returned = HashSet::new();
 
         for line in body.lines().skip(1) {
             let fields: Vec<&str> = line.split(';').collect();
@@ -476,6 +547,7 @@ async fn backfill_tesouro(
             if date < start || date > end {
                 continue;
             }
+            returned.insert(date);
             if !missing.contains(&date) {
                 continue;
             }
@@ -501,9 +573,46 @@ async fn backfill_tesouro(
                 prices_backfilled += 1;
             }
         }
+
+        record_gaps(db, symbol, TESOURO_SOURCE, &missing, &returned, today);
     }
 
     (prices_backfilled, 0, symbols_up_to_date, false)
+}
+
+/// Remember the missing days `source` was just asked for and didn't return, so
+/// they aren't requested again on every launch.
+fn record_gaps(
+    db: &Database,
+    symbol: &str,
+    source: &str,
+    missing: &HashSet<NaiveDate>,
+    returned: &HashSet<NaiveDate>,
+    today: NaiveDate,
+) {
+    let gaps = unfillable_days(missing, returned, today - Duration::days(GAP_SETTLE_DAYS));
+    if gaps.is_empty() {
+        return;
+    }
+    if let Err(e) = queries::insert_price_gaps(db, symbol, source, &gaps) {
+        eprintln!(
+            "[reconcile] warning: failed to record price gaps for {}: {}",
+            symbol, e
+        );
+    }
+}
+
+/// Missing days, old enough to have settled, that the source's answer lacked.
+fn unfillable_days(
+    missing: &HashSet<NaiveDate>,
+    returned: &HashSet<NaiveDate>,
+    settled_through: NaiveDate,
+) -> Vec<NaiveDate> {
+    missing
+        .iter()
+        .filter(|d| **d <= settled_through && !returned.contains(*d))
+        .copied()
+        .collect()
 }
 
 /// Parse our Tesouro symbol into (type_prefix, maturity_year).
@@ -529,11 +638,16 @@ fn parse_tesouro_symbol(symbol: &str) -> (String, String) {
 /// this, idempotent re-upserts of already-present dates (notably the Tesouro CSV
 /// re-download) would keep the worker counter > 0 forever and prevent
 /// `start_backfill_worker` from terminating.
+///
+/// Days recorded in `price_gaps` for `source` count as known: that source was
+/// already asked and has nothing for them (e.g. a Swiss holiday the NYSE
+/// calendar treats as a trading day).
 fn backfill_date_range(
     db: &Database,
     symbol: &str,
     asset_type: &str,
-    today: NaiveDate,
+    through: NaiveDate,
+    source: &str,
 ) -> Result<Option<(NaiveDate, NaiveDate, HashSet<NaiveDate>)>, Box<dyn std::error::Error>> {
     let txs = queries::get_transactions_by_symbol(db, symbol)?;
     let first_tx_date = match txs.first() {
@@ -541,7 +655,7 @@ fn backfill_date_range(
         None => return Ok(None),
     };
 
-    let present: HashSet<NaiveDate> = {
+    let mut known: HashSet<NaiveDate> = {
         let mut stmt = db
             .conn()
             .prepare("SELECT date FROM daily_prices WHERE symbol = ?")?;
@@ -550,8 +664,9 @@ fn backfill_date_range(
             .filter_map(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok())
             .collect()
     };
+    known.extend(queries::get_price_gaps(db, symbol, source)?);
 
-    let missing_vec = calendar::missing_trading_days(first_tx_date, today, asset_type, &present);
+    let missing_vec = calendar::missing_trading_days(first_tx_date, through, asset_type, &known);
     if missing_vec.is_empty() {
         return Ok(None);
     }
@@ -636,7 +751,7 @@ mod tests {
             .unwrap();
         }
 
-        let plan = backfill_date_range(&db, "KULR", "stock_intl", today)
+        let plan = backfill_date_range(&db, "KULR", "stock_intl", today, "yahoo:KULR")
             .unwrap()
             .expect("expected a backfill plan when middle gaps exist");
 
@@ -680,7 +795,7 @@ mod tests {
             .unwrap();
         }
 
-        let range = backfill_date_range(&db, "KULR", "stock_intl", today).unwrap();
+        let range = backfill_date_range(&db, "KULR", "stock_intl", today, "yahoo:KULR").unwrap();
         assert!(range.is_none(), "complete data should not need backfill");
     }
 
@@ -700,7 +815,7 @@ mod tests {
         // Only the bogus Sunday row exists — every weekday in between is missing.
         queries::upsert_daily_price(&db, &mk_price("KULR", today)).unwrap();
 
-        let plan = backfill_date_range(&db, "KULR", "stock_intl", today)
+        let plan = backfill_date_range(&db, "KULR", "stock_intl", today, "yahoo:KULR")
             .unwrap()
             .expect("weekend pollution must not mark symbol as up-to-date");
 
@@ -724,12 +839,67 @@ mod tests {
         queries::upsert_daily_price(&db, &mk_price("BTC", first_tx)).unwrap();
         queries::upsert_daily_price(&db, &mk_price("BTC", today)).unwrap();
 
-        let plan = backfill_date_range(&db, "BTC", "crypto", today)
+        let plan = backfill_date_range(&db, "BTC", "crypto", today, "binance")
             .unwrap()
             .expect("crypto gaps must be detected on weekend days too");
 
         assert_eq!(plan.0, NaiveDate::from_ymd_opt(2026, 4, 14).unwrap());
         assert_eq!(plan.1, NaiveDate::from_ymd_opt(2026, 4, 18).unwrap());
         assert_eq!(plan.2.len(), 5);
+    }
+
+    fn d(m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, m, day).unwrap()
+    }
+
+    #[test]
+    fn backfill_date_range_skips_gaps_recorded_for_the_same_source() {
+        let db = Database::open_in_memory().unwrap();
+        queries::insert_transaction(
+            &db,
+            &mk_tx("ANAU", d(4, 13), crate::types::AssetType::StockIntl),
+        )
+        .unwrap();
+        for day in [13, 15, 17] {
+            queries::upsert_daily_price(&db, &mk_price("ANAU", d(4, day))).unwrap();
+        }
+        queries::insert_price_gaps(&db, "ANAU", "yahoo:ANAU.SW", &[d(4, 14), d(4, 16)]).unwrap();
+
+        let same_source =
+            backfill_date_range(&db, "ANAU", "stock_intl", d(4, 17), "yahoo:ANAU.SW").unwrap();
+        assert!(
+            same_source.is_none(),
+            "recorded gaps must not be requested again"
+        );
+
+        let other_source =
+            backfill_date_range(&db, "ANAU", "stock_intl", d(4, 17), "yahoo:ANAU-USD.SW")
+                .unwrap()
+                .expect("gaps recorded for another ticker must not hide missing days");
+        assert_eq!(other_source.2, [d(4, 14), d(4, 16)].into_iter().collect());
+    }
+
+    #[test]
+    fn unfillable_days_are_settled_days_the_source_did_not_return() {
+        let missing: HashSet<NaiveDate> = [d(11, 2), d(11, 3), d(11, 20), d(11, 30)]
+            .into_iter()
+            .collect();
+        let returned: HashSet<NaiveDate> = [d(11, 3), d(11, 4)].into_iter().collect();
+
+        let mut gaps = unfillable_days(&missing, &returned, d(11, 25));
+        gaps.sort();
+
+        assert_eq!(gaps, vec![d(11, 2), d(11, 20)]);
+    }
+
+    #[test]
+    fn quote_is_converted_into_the_position_currency() {
+        let chf_close = 20.25;
+        let chf_brl = 6.6075;
+        let usd_brl = 5.5686;
+
+        let usd_close = in_position_currency(chf_close, chf_brl, usd_brl);
+
+        assert!((usd_close - 24.0277).abs() < 1e-3, "got {usd_close}");
     }
 }
