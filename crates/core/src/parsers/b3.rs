@@ -10,6 +10,17 @@ use crate::{AssetType, Income, IncomeType, Source, Transaction, TxType};
 pub struct B3ImportResult {
     pub transactions: Vec<Transaction>,
     pub income: Vec<Income>,
+    pub unhandled: Vec<UnhandledRow>,
+}
+
+/// A row whose movimentação type the parser has no branch for, so it was not
+/// imported. Corporate actions (Atualização, Incorporação) among these may
+/// need reflecting by hand.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnhandledRow {
+    pub date: NaiveDate,
+    pub movimentacao: String,
+    pub symbol: String,
 }
 
 pub fn parse_b3_xlsx(path: &Path) -> Result<B3ImportResult, Box<dyn std::error::Error>> {
@@ -19,6 +30,7 @@ pub fn parse_b3_xlsx(path: &Path) -> Result<B3ImportResult, Box<dyn std::error::
 
     let mut transactions = Vec::new();
     let mut income = Vec::new();
+    let mut unhandled = Vec::new();
 
     for (i, row) in sheet.rows().enumerate() {
         // Skip header row
@@ -188,17 +200,21 @@ pub fn parse_b3_xlsx(path: &Path) -> Result<B3ImportResult, Box<dyn std::error::
                 });
             }
 
-            // Tesouro position adjustment / FII rendimento / etc. — out of
-            // scope for now. Logged so unfamiliar types surface during import.
-            other => {
-                eprintln!("Unknown B3 movimentação type: {}", other);
-            }
+            // Tesouro position adjustment / FII rendimento / corporate actions
+            // etc. — out of scope for now. Returned so the import can surface
+            // them to the user.
+            other => unhandled.push(UnhandledRow {
+                date,
+                movimentacao: other.to_string(),
+                symbol,
+            }),
         }
     }
 
     Ok(B3ImportResult {
         transactions,
         income,
+        unhandled,
     })
 }
 

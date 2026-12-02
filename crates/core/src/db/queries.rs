@@ -43,6 +43,37 @@ pub fn get_transactions_by_symbol(db: &Database, symbol: &str) -> Result<Vec<Tra
     rows.collect()
 }
 
+/// Stored trades from `source` on `date` for `symbol` with the same side and
+/// exact unit price.
+pub fn get_trades_at_price(
+    db: &Database,
+    source: &Source,
+    date: NaiveDate,
+    symbol: &str,
+    tx_type: &TxType,
+    unit_price: f64,
+) -> Result<Vec<Transaction>> {
+    let mut stmt = db.conn().prepare(
+        "SELECT id, source, asset_type, symbol, tx_type, date, quantity, unit_price,
+                currency, total_value, brl_rate, total_brl, commission, fee_brl,
+                notes, import_hash
+         FROM transactions
+         WHERE source = ?1 AND date = ?2 AND symbol = ?3 AND tx_type = ?4
+           AND unit_price = ?5",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            source.as_str(),
+            date.to_string(),
+            symbol,
+            tx_type.as_str(),
+            unit_price
+        ],
+        row_to_transaction,
+    )?;
+    rows.collect()
+}
+
 pub fn get_all_transactions(db: &Database) -> Result<Vec<Transaction>> {
     let mut stmt = db.conn().prepare(
         "SELECT id, source, asset_type, symbol, tx_type, date, quantity, unit_price,

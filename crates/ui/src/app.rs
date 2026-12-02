@@ -401,33 +401,12 @@ impl AppRoot {
 
                 for path in &paths {
                     let msg = match source {
-                        "b3" => match dinheiros_core::parsers::b3::parse_b3_xlsx(path) {
-                            Ok(result) => {
-                                let mut tx_new = 0u32;
-                                let mut inc_new = 0u32;
-                                for tx in &result.transactions {
-                                    if let Ok(true) =
-                                        dinheiros_core::db::queries::insert_transaction(&db, tx)
-                                    {
-                                        tx_new += 1;
-                                    }
-                                }
-                                for inc in &result.income {
-                                    if let Ok(true) =
-                                        dinheiros_core::db::queries::insert_income(&db, inc)
-                                    {
-                                        inc_new += 1;
-                                    }
-                                }
-                                format!(
-                                    "{}: {} tx ({} new), {} income ({} new)",
-                                    path.file_name().unwrap_or_default().to_string_lossy(),
-                                    result.transactions.len(),
-                                    tx_new,
-                                    result.income.len(),
-                                    inc_new
-                                )
-                            }
+                        "b3" => match dinheiros_core::import::import_b3_xlsx(&db, path) {
+                            Ok(summary) => format!(
+                                "{}: {}",
+                                path.file_name().unwrap_or_default().to_string_lossy(),
+                                summary.status_line()
+                            ),
                             Err(e) => format!(
                                 "{}: error: {e}",
                                 path.file_name().unwrap_or_default().to_string_lossy()

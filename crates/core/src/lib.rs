@@ -2,6 +2,7 @@ pub mod api;
 pub mod calendar;
 pub mod db;
 pub mod export;
+pub mod import;
 pub mod maintenance;
 pub mod parsers;
 pub mod portfolio;
