@@ -8,6 +8,7 @@ use gpui_component::table::{Column, ColumnSort, DataTable, TableDelegate, TableS
 use gpui_component::{Sizable, Size};
 
 use dinheiros_core::portfolio;
+use dinheiros_core::portfolio::lineage::lineage_label;
 use dinheiros_core::types::*;
 
 use crate::app::AppRoot;
@@ -510,11 +511,14 @@ fn apply_sort(positions: &mut [Position], (col_ix, direction): (usize, ColumnSor
 /// (tickers, BTC, etc.) are passed through unchanged — a stock whose ticker
 /// happened to end in a 4-digit year should not be rewritten.
 ///
+/// A ticker with recorded predecessors in `symbol_lineage` renders as
+/// `ILLR ← AGBA`.
+///
 /// `pos.symbol` itself is untouched — it's still the DB key used by prices,
 /// backfill, cost basis, etc.
 fn display_symbol(pos: &Position) -> String {
     let Some(stripped) = pos.symbol.strip_prefix("Tesouro ") else {
-        return pos.symbol.clone();
+        return lineage_label(&pos.symbol, &pos.former_symbols);
     };
     let bytes = stripped.as_bytes();
     if bytes.len() >= 5
