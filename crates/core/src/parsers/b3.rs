@@ -181,6 +181,24 @@ pub fn parse_b3_xlsx(path: &Path) -> Result<B3ImportResult, Box<dyn std::error::
                     import_hash,
                 });
             }
+            // Selic correction paid with a late dividend/JCP installment, or an
+            // FII's monthly payout. B3 reports no withholding for these rows.
+            "Rendimento" => {
+                income.push(Income {
+                    id: None,
+                    source: Source::B3,
+                    symbol,
+                    date,
+                    income_type: IncomeType::Rendimento,
+                    currency: "BRL".to_string(),
+                    gross_value: valor_operacao,
+                    tax_withheld: None,
+                    tax_origin: Some("BR".to_string()),
+                    brl_rate: 1.0,
+                    net_value_brl: valor_operacao,
+                    import_hash,
+                });
+            }
             "Juros Sobre Capital Próprio" => {
                 let tax = valor_operacao * 0.15;
                 let net = valor_operacao - tax;

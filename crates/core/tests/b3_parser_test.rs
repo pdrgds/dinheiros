@@ -113,6 +113,41 @@ fn test_b3_jcp_tax_calculation() {
     }
 }
 
+/// "Rendimento" is income: the Selic correction B3 pays alongside a late
+/// dividend/JCP installment, and the monthly payout of FIIs. Two rows on the
+/// same day differ only by unit price and must both be kept.
+#[test]
+fn test_b3_rendimento_rows_become_income() {
+    let tmp = tempfile::tempdir().unwrap();
+    let petr4 = "PETR4 - PETROLEO BRASILEIRO S/A - PETROBRAS";
+    #[rustfmt::skip]
+    let rows: Vec<common::B3Row> = vec![
+        ("Credito", "20/05/2024", "Dividendo",  petr4, 37.0, 0.55,  20.35),
+        ("Credito", "20/05/2024", "Rendimento", petr4, 37.0, 0.035,  0.99),
+        ("Credito", "20/05/2024", "Rendimento", petr4, 37.0, 0.022,  0.64),
+    ];
+    let path = common::write_b3_xlsx(tmp.path(), "rendimento.xlsx", &rows);
+
+    let result = parse_b3_xlsx(&path).expect("failed to parse B3 XLSX");
+
+    let rendimentos: Vec<_> = result
+        .income
+        .iter()
+        .filter(|i| i.income_type == IncomeType::Rendimento)
+        .collect();
+    assert_eq!(rendimentos.len(), 2);
+    assert_ne!(rendimentos[0].import_hash, rendimentos[1].import_hash);
+    let first = rendimentos[0];
+    assert_eq!(first.symbol, "PETR4");
+    assert_eq!(first.date, NaiveDate::from_ymd_opt(2024, 5, 20).unwrap());
+    assert_eq!(first.source, Source::B3);
+    assert_eq!(first.gross_value, 0.99);
+    assert_eq!(first.tax_withheld, None);
+    assert_eq!(first.net_value_brl, 0.99);
+    assert_eq!(first.tax_origin, Some("BR".to_string()));
+    assert!(result.transactions.is_empty());
+}
+
 #[test]
 fn test_b3_import_hash_deterministic() {
     let tmp = tempfile::tempdir().unwrap();

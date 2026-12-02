@@ -98,6 +98,7 @@ fn render_income_row(ev: &Income) -> Div {
     let type_label = match ev.income_type {
         IncomeType::Dividend => "Dividend",
         IncomeType::Jcp => "JCP",
+        IncomeType::Rendimento => "Rendimento",
     };
 
     let tax_str = match ev.tax_withheld {
